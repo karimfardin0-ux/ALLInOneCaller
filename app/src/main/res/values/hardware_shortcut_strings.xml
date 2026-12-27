@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="hardware_shortcut_description">Detects your assigned volume-button shortcuts for PeaceMode. Volume buttons keep their normal behavior. PeaceMode does not read app screens.</string>
+    <string name="peace_whatsapp_accessibility">Send a prepared PeaceMode reply only in a matching WhatsApp chat after a declined call.</string>
+</resources>

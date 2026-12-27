@@ -1,0 +1,23 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="peace_white">#FFFFFF</color>
+    <color name="peace_black">#000000</color>
+
+    <color name="peace_light_surface">#F7F7F8</color>
+    <color name="peace_light_raised">#F2F3F5</color>
+    <color name="peace_light_line">#E5E7EB</color>
+    <color name="peace_light_text">#0F1419</color>
+    <color name="peace_light_muted">#536471</color>
+    <color name="peace_light_accent_surface">#EBEDF0</color>
+    <color name="peace_light_track">#CFD3D8</color>
+    <color name="peace_light_thumb">#50565C</color>
+    <color name="peace_light_ripple">#1A000000</color>
+    <color name="peace_light_text_selection">#300F1419</color>
+
+    <color name="peace_dark_background">#403D3D</color>
+    <color name="peace_dark_surface">#4B4848</color>
+    <color name="peace_dark_text">#F5F3F2</color>
+    <color name="peace_dark_muted">#C2BEBE</color>
+    <color name="peace_dark_ripple">#24FFFFFF</color>
+    <color name="peace_dark_text_selection">#45FFFFFF</color>
+</resources>

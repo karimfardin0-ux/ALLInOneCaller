@@ -1,0 +1,62 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">PeaceMode</string>
+    <style name="Theme.PeaceMode" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/peace_white</item>
+        <item name="android:colorAccent">@color/peace_black</item>
+        <item name="android:colorBackground">@color/peace_white</item>
+        <item name="android:colorBackgroundFloating">@color/peace_light_surface</item>
+        <item name="android:textColorPrimary">@color/peace_light_text</item>
+        <item name="android:textColorSecondary">@color/peace_light_muted</item>
+        <item name="android:textColorHighlight">@color/peace_light_text_selection</item>
+        <item name="android:colorControlNormal">@color/peace_light_muted</item>
+        <item name="android:colorControlHighlight">@color/peace_light_ripple</item>
+        <item name="android:windowLightStatusBar">true</item>
+        <item name="android:windowLightNavigationBar">true</item>
+        <item name="android:navigationBarColor">@color/peace_white</item>
+        <item name="android:statusBarColor">@color/peace_white</item>
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+    <style name="Theme.PeaceMode.Sheet" parent="Theme.PeaceMode">
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:windowAnimationStyle">@style/PeaceMode.SheetAnimation</item>
+    </style>
+    <style name="Theme.PeaceMode.Dark" parent="android:style/Theme.Material.NoActionBar">
+        <item name="android:windowBackground">@color/peace_dark_background</item>
+        <item name="android:colorAccent">@color/peace_dark_text</item>
+        <item name="android:colorBackground">@color/peace_dark_background</item>
+        <item name="android:colorBackgroundFloating">@color/peace_dark_surface</item>
+        <item name="android:textColorPrimary">@color/peace_dark_text</item>
+        <item name="android:textColorSecondary">@color/peace_dark_muted</item>
+        <item name="android:textColorHighlight">@color/peace_dark_text_selection</item>
+        <item name="android:colorControlNormal">@color/peace_dark_muted</item>
+        <item name="android:colorControlHighlight">@color/peace_dark_ripple</item>
+        <item name="android:windowLightStatusBar">false</item>
+        <item name="android:windowLightNavigationBar">false</item>
+        <item name="android:navigationBarColor">@color/peace_dark_background</item>
+        <item name="android:statusBarColor">@color/peace_dark_background</item>
+        <item name="android:forceDarkAllowed">false</item>
+        <item name="android:windowActionModeOverlay">true</item>
+        <item name="android:windowNoTitle">true</item>
+    </style>
+    <style name="Theme.PeaceMode.Dark.Sheet" parent="Theme.PeaceMode.Dark">
+        <item name="android:windowIsFloating">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:backgroundDimEnabled">true</item>
+        <item name="android:windowAnimationStyle">@style/PeaceMode.SheetAnimation</item>
+    </style>
+    <style name="PeaceMode.SheetAnimation" parent="android:style/Animation">
+        <item name="android:windowEnterAnimation">@anim/peace_sheet_in</item>
+        <item name="android:windowExitAnimation">@anim/peace_sheet_out</item>
+    </style>
+    <style name="PeaceModeSansText">
+        <item name="android:fontFamily">sans-serif</item>
+    </style>
+    <style name="PeaceModeMonoText">
+        <item name="android:fontFamily">monospace</item>
+    </style>
+</resources>

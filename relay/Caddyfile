@@ -1,0 +1,8 @@
+{$PEACE_RELAY_HOST} {
+    reverse_proxy 127.0.0.1:8080 {
+        header_up X-Peace-Client {remote_host}
+        transport http {
+            response_header_timeout 120s
+        }
+    }
+}
