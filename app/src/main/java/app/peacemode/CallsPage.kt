@@ -13,7 +13,6 @@ import android.view.Gravity
 import android.view.View
 import android.widget.Button
 import android.widget.CheckBox
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
@@ -33,57 +32,23 @@ internal class CallsPage(private val activity: MainActivity, private val forms: 
     private var loading = false
     private var loadedAt = Long.MIN_VALUE
     private var refresh: Button? = null
-    private var recentSearch: EditText? = null
-    private var searchField: EditText? = null
+    private var search: BottomSearch? = null
+    private val lookup = SearchLookup()
+    private var shownCalls = emptyList<DeviceCall>()
+    private var fullResults: LinearLayout? = null
+    private var fullRefresh: Button? = null
+    private var currentScroll: ScrollView? = null
+    private var filtered: CallMatches? = null
+    private var renderedData: CallsSnapshot? = null
 
-    fun clearSearch(onlyFocused: Boolean = false): Boolean {
-        val field = searchField ?: return false
-        if (selection != null || deleting || !field.isAttachedToWindow ||
-            !field.hasFocus() && (onlyFocused || field.text.isEmpty())) return false
-        field.clearFocus()
-        if (field.text.isNotEmpty()) field.text.clear()
-        activity.getSystemService(android.view.inputmethod.InputMethodManager::class.java)
-            ?.hideSoftInputFromWindow(field.windowToken, 0)
-        return true
+    fun clearSearch(onlyFocused: Boolean = false) =
+        selection == null && !deleting && search?.clear(onlyFocused) == true
+
+    fun release() {
+        lookup.cancel()
+        closeDialPad()
     }
 
-    private fun searchBox(): View {
-        val edit = object : EditText(activity) {
-            override fun onKeyPreIme(keyCode: Int, event: android.view.KeyEvent): Boolean {
-                if (keyCode == android.view.KeyEvent.KEYCODE_BACK && hasFocus()) {
-                    if (event.action == android.view.KeyEvent.ACTION_UP && !event.isCanceled) clearSearch()
-                    return true
-                }
-                return super.onKeyPreIme(keyCode, event)
-            }
-        }
-        ui.input(query, "Search name or number", field = edit)
-        searchField = edit
-        recentSearch = edit.takeUnless { browsingContacts }
-        val clear = ui.iconButton("Clear search", "CLOSE") { clearSearch() }.apply {
-            background = ui.ripple(palette.raised, 24)
-        }
-        fun update() {
-            val visible = edit.hasFocus() || edit.text.isNotEmpty()
-            clear.visibility = if (visible) View.VISIBLE else View.GONE
-            edit.setPaddingRelative(ui.dp(13), ui.dp(13), ui.dp(if (visible) 51 else 13), ui.dp(13))
-        }
-        edit.onFocusChangeListener = View.OnFocusChangeListener { _, _ -> update() }
-        edit.watchText {
-            if (searchField === edit) {
-                query = it
-                update()
-                showResults()
-            }
-        }
-        update()
-        return FrameLayout(activity).apply {
-            isFocusableInTouchMode = true
-            addView(edit, FrameLayout.LayoutParams(-1, -2))
-            addView(clear, FrameLayout.LayoutParams(ui.dp(48), ui.dp(48), Gravity.END or Gravity.CENTER_VERTICAL)
-                .apply { marginEnd = ui.dp(2) })
-        }
-    }
     private var selectionBar: HistorySelectionBar? = null
     private var selection: MutableSet<CallHistoryKey>? = null
     private var deleting = false
@@ -132,20 +97,32 @@ internal class CallsPage(private val activity: MainActivity, private val forms: 
                 val currentName = call.number?.let(identity::key)?.let(contactNames::get)
                 if (currentName == null || currentName == call.name) call else call.copy(name = currentName)
             }
+            val loaded = CallsSnapshot(named.take(requested - 1), recents != null, named.size >= requested,
+                contacts, contactNames, contactSectionStarts(contacts))
+            val different = loaded != old
             activity.runOnUiThread {
                 if (loadId != generation || activity.isDestroyed || activity.isFinishing) return@runOnUiThread
-                val loaded = CallsSnapshot(named.take(limit), recents != null, named.size > limit, contacts, contactNames)
-                val different = loaded != snapshot
-                snapshot = loaded
-                openPad?.updateContacts(contacts)
+                if (different || snapshot !== old) {
+                    snapshot = loaded
+                    openPad?.updateContacts(contacts)
+                }
                 loading = false
                 loadedAt = SystemClock.uptimeMillis()
-                if (different) showResults() else updateRefresh()
+                if (renderedData !== snapshot) showResults() else updateRefresh()
             }
         }
     }
 
     fun show(body: LinearLayout) {
+        lookup.cancel()
+        fullResults = null
+        fullRefresh = null
+        currentScroll = null
+        search = BottomSearch(ui, query, "Search name or number") {
+            query = it
+            currentScroll?.scrollTo(0, 0)
+            showResults()
+        }
         activity.addCallToken?.let { token ->
             val sim = PeaceInCallService.live?.additionalAccount(token)?.label ?: "current SIM"
             body.addView(ui.note("Tap a name or number to call using $sim."))
@@ -155,6 +132,10 @@ internal class CallsPage(private val activity: MainActivity, private val forms: 
             addView(ui.button("Recents", primary = !browsingContacts) { selectContacts(false) }, ui.weighted())
             addView(ui.horizontalSpace(8))
             addView(ui.button("Contacts", primary = browsingContacts) { selectContacts(true) }, ui.weighted())
+            if (browsingContacts) {
+                addView(ui.horizontalSpace(8))
+                addView(ui.iconButton("Open dial pad", "KEYPAD") { dialPad() })
+            }
         })
         body.addView(ui.space(8))
         if (browsingContacts) {
@@ -172,8 +153,6 @@ internal class CallsPage(private val activity: MainActivity, private val forms: 
             body.addView(ui.button("Set up incoming-call alerts") { activity.navigate(Page.SETTINGS) })
             body.addView(ui.space(8))
         }
-        body.addView(searchBox())
-        body.addView(ui.space(10))
         if (!activity.hasAccess(Manifest.permission.READ_CONTACTS)) {
             body.addView(ui.button("Allow contacts for search") { activity.askContacts() })
             body.addView(ui.space(7))
@@ -208,14 +187,7 @@ internal class CallsPage(private val activity: MainActivity, private val forms: 
     }
 
     private fun showContacts(body: LinearLayout) {
-        recentSearch = null
         selectionBar = null
-        body.addView(ui.row().apply {
-            addView(searchBox(), ui.weighted())
-            addView(ui.horizontalSpace(8))
-            addView(ui.iconButton("Open dial pad", "KEYPAD") { dialPad() })
-        })
-        body.addView(ui.space(8))
         if (!activity.hasAccess(Manifest.permission.READ_CONTACTS)) {
             body.addView(ui.button("Allow Contacts access") { activity.askContacts() })
             body.addView(ui.space(8))
@@ -224,7 +196,14 @@ internal class CallsPage(private val activity: MainActivity, private val forms: 
         showResults()
     }
 
-    fun recentsViewport(scroll: ScrollView) = ui.col().apply {
+    fun viewport(body: LinearLayout, scroll: ScrollView?) = ui.col().apply {
+        currentScroll = scroll
+        val results = if (browsingContacts) body else recentsViewport(requireNotNull(scroll))
+        addView(results, LinearLayout.LayoutParams(-1, 0, 1f))
+        addView(requireNotNull(search).view)
+    }
+
+    private fun recentsViewport(scroll: ScrollView) = ui.col().apply {
         val actions = HistorySelectionBar(ui, { cancelSelection() }, ::toggleAll, ::confirmSelectedDeletion)
         selectionBar = actions
         actions.view.setPadding(ui.dp(20), ui.dp(5), ui.dp(20), ui.dp(5))
@@ -249,32 +228,95 @@ internal class CallsPage(private val activity: MainActivity, private val forms: 
         with(ui) { makeButton { dialPad() } }
     }
 
+    private data class CallMatches(
+        val term: String,
+        val calls: List<DeviceCall>,
+        val people: List<PhoneContact>,
+        val starts: Map<Char, Int>,
+        val suggestions: List<Pair<PhoneContact, String>> = emptyList()
+    )
+
+    private fun matches(data: CallsSnapshot, term: String, contactsOnly: Boolean): CallMatches {
+        if (contactsOnly) {
+            val people = data.contacts.asSequence().takeWhile { !Thread.currentThread().isInterrupted }
+                .filter { person -> person.numbers.any { phoneSearchMatches(term, person.name, it) } }.toList()
+            return CallMatches(term, emptyList(), people, contactSectionStarts(people))
+        }
+        val suggestions = data.contacts.asSequence().takeWhile { !Thread.currentThread().isInterrupted }
+            .flatMap { contact ->
+                contact.numbers.asSequence().filter { phoneSearchMatches(term, contact.name, it) }.map { contact to it }
+            }.take(13).toList()
+        val calls = data.calls.filter { phoneSearchMatches(term, it.name, it.number) }
+        return CallMatches(term, calls, emptyList(), emptyMap(), suggestions)
+    }
+
     private fun showResults() {
-        val area = resultArea ?: return
-        refresh = null
-        area.removeAllViews()
+        lookup.cancel()
+        val host = resultArea ?: return
         val data = snapshot
-        updateSelection()
+        if (renderedData !== data) {
+            renderedData = data
+            fullResults = null
+            fullRefresh = null
+            filtered = null
+            host.removeAllViews()
+            shownCalls = emptyList()
+        }
         if (data == null) {
-            area.addView(ui.note("Loading calls…"))
+            if (host.childCount == 0) host.addView(ui.note("Loading calls…"))
             return
         }
+        val term = query.trim()
+        val contactsOnly = browsingContacts
+        val cached = filtered
+        if (term.isEmpty()) {
+            display(host, data, CallMatches("", data.calls, data.contacts, data.starts))
+        } else if (cached != null && cached.term == term && !contactsOnly) {
+            display(host, data, cached)
+        } else {
+            // Retain the old list while typing, but never apply an outdated lookup.
+            lookup.submit({ matches(data, term, contactsOnly) }) { result ->
+                if (host === resultArea && data === snapshot && term == query.trim() &&
+                    contactsOnly == browsingContacts && !activity.isDestroyed && !activity.isFinishing) {
+                    if (!contactsOnly) filtered = result
+                    display(host, data, result)
+                }
+            }
+        }
+    }
+
+    private fun display(host: LinearLayout, data: CallsSnapshot, result: CallMatches) {
+        shownCalls = result.calls
+        updateSelection()
+        val reusable = result.term.isEmpty() && selection == null && !deleting
+        val cached = if (reusable) fullResults else null
+        if (cached != null && cached.parent === host) {
+            updateRefresh()
+            return
+        }
+        host.removeAllViews()
+        val area = cached ?: ui.col()
+        host.addView(area, LinearLayout.LayoutParams(-1, if (browsingContacts) -1 else -2))
+        if (cached != null) {
+            refresh = fullRefresh
+            updateRefresh()
+            return
+        }
+        refresh = null
+        if (reusable) fullResults = area
         if (browsingContacts) {
-            val people = data.contacts.filter { contact -> contact.numbers.any { phoneSearchMatches(query, contact.name, it) } }
+            val people = result.people
             if (people.isEmpty()) {
                 area.addView(ui.note(if (query.isBlank()) "No contacts with phone numbers." else "No contacts match this search."))
             } else {
-                area.addView(contactBrowser(ui, people, history = { person ->
+                area.addView(contactBrowser(ui, people, result.starts, history = { person ->
                     chooseNumber(person) { if (adding) placeCall(it, person.name) else openHistory(person, it) }
                 }, call = { person -> chooseNumber(person) { placeCall(it, person.name) } }), LinearLayout.LayoutParams(-1, -1))
             }
             return
         }
-        if (selection == null && query.isNotBlank()) {
-            val contacts = data.contacts.asSequence().flatMap { contact ->
-                contact.numbers.asSequence().filter { phoneSearchMatches(query, contact.name, it) }
-                    .map { contact to it }
-            }.take(13).toList()
+        if (selection == null && result.term.isNotEmpty()) {
+            val contacts = result.suggestions
             if (contacts.isNotEmpty()) {
                 area.addView(ui.section("Contacts"))
                 contacts.take(12).forEach { (contact, number) ->
@@ -290,43 +332,53 @@ internal class CallsPage(private val activity: MainActivity, private val forms: 
             addView(ui.section(if (data.deviceHistory) "Recent calls" else "PeaceMode history"), ui.weighted())
             val reload = ui.button("Refresh") { load() }
             refresh = reload
+            if (reusable) fullRefresh = reload
             updateRefresh()
             addView(reload)
         })
         if (!data.deviceHistory && activity.hasAccess(Manifest.permission.READ_CALL_LOG)) {
-            area.addView(ui.note("Android did not provide the device call log. Showing your screened calls."))
+            area.addView(ui.note("Android did not provide the device call log. Showing PeaceMode history."))
         }
-        val recents = visibleRecents()
+        val recents = result.calls
         if (recents.isEmpty()) {
             area.addView(ui.card(12).apply {
                 addView(ui.note(if (query.isBlank()) "Your recent calls will appear here." else "No calls match this search."))
             })
         }
-        recents.forEach { entry ->
-            val key = entry.historyKey
-            val checked = selection?.let { key in it }
-            val highlighted = entry.type == PhoneCallType.MISSED || entry.type == PhoneCallType.BLOCKED
-            val number = entry.number
-            val subtitle = listOfNotNull(number?.takeUnless { it == entry.name }, entry.direction,
-                activity.formatDate(entry.time)).joinToString(" · ")
-            area.addView(callRow(entry.name ?: number ?: "Unknown caller", subtitle, entry.glyph, highlighted,
-                person = PhoneContact(entry.name ?: number ?: "Unknown caller", listOfNotNull(number)),
-                detail = {
-                    if (!deleting) {
-                        if (adding) {
-                            if (number == null) activity.toast("This call has no dialable number.")
-                            else placeCall(number, entry.name)
-                        } else if (selection == null) openCall(entry, data)
-                        else if (key != null) toggleSelection(key)
-                    }
-                },
-                call = number?.takeIf { selection == null && !deleting }?.let { { placeCall(it, entry.name) } },
-                checked = checked, longPress = key?.takeUnless { adding }?.let { { toggleSelection(it) } }))
-            area.addView(ui.space(7))
+        // Inflate a screenful at a time. Detached search results must not keep building rows.
+        fun appendRows(from: Int) {
+            if (area !== fullResults && area.parent !== resultArea) return
+            val end = minOf(from + 8, recents.size)
+            for (index in from until end) {
+                val entry = recents[index]
+                val key = entry.historyKey
+                val checked = selection?.let { key in it }
+                val highlighted = entry.type == PhoneCallType.MISSED || entry.type == PhoneCallType.BLOCKED
+                val number = entry.number
+                val subtitle = listOfNotNull(number?.takeUnless { it == entry.name }, entry.direction,
+                    activity.formatDate(entry.time)).joinToString(" · ")
+                area.addView(callRow(entry.name ?: number ?: "Unknown caller", subtitle, entry.glyph, highlighted,
+                    person = PhoneContact(entry.name ?: number ?: "Unknown caller", listOfNotNull(number)),
+                    detail = {
+                        if (!deleting) {
+                            if (adding) {
+                                if (number == null) activity.toast("This call has no dialable number.")
+                                else placeCall(number, entry.name)
+                            } else if (selection == null) openCall(entry, data)
+                            else if (key != null) toggleSelection(key)
+                        }
+                    },
+                    call = number?.takeIf { selection == null && !deleting }?.let { { placeCall(it, entry.name) } },
+                    checked = checked, longPress = key?.takeUnless { adding }?.let { { toggleSelection(it) } }))
+                area.addView(ui.space(7))
+            }
+            if (end < recents.size) {
+                host.postOnAnimation { appendRows(end) }
+            } else if (data.hasMore) {
+                area.addView(ui.button("Load older calls") { limit += 60; load() })
+            }
         }
-        if (data.hasMore) {
-            area.addView(ui.button("Load older calls") { limit += 60; load() }.apply { isEnabled = !loading && !deleting })
-        }
+        appendRows(0)
     }
 
     private fun updateRefresh() {
@@ -387,18 +439,17 @@ internal class CallsPage(private val activity: MainActivity, private val forms: 
         }
     }
 
-    private fun visibleRecents(): List<DeviceCall> =
-        snapshot?.calls.orEmpty().filter { phoneSearchMatches(query, it.name, it.number) }
+    private fun visibleRecents(): List<DeviceCall> = shownCalls
 
     private fun updateSelection() {
-        val visible = visibleRecents().mapNotNull(DeviceCall::historyKey).toSet()
+        val visible = if (selection == null) emptySet() else shownCalls.mapNotNull(DeviceCall::historyKey).toSet()
         selection?.retainAll(visible)
-        recentSearch?.isEnabled = selection == null && !deleting
+        search?.field?.isEnabled = selection == null && !deleting
         selectionBar?.show(selection?.size, visible.size, deleting)
     }
 
     private fun toggleSelection(key: CallHistoryKey) {
-        if (deleting) return
+        if (deleting || (query.isNotBlank() && filtered?.term != query.trim())) return
         val keys = selection ?: linkedSetOf<CallHistoryKey>().also { selection = it }
         if (!keys.add(key)) keys.remove(key)
         showResults()
@@ -424,6 +475,10 @@ internal class CallsPage(private val activity: MainActivity, private val forms: 
     fun showHistoryMenu() {
         if (deleting) return
         ui.sheet("Call history", ui.form(), actions = listOf(
+            SheetAction("Call activity") { menu ->
+                menu.dismiss()
+                activity.showCallActivity()
+            },
             SheetAction("Clear call history", danger = true) { menu ->
                 menu.dismiss()
                 activity.withCallHistoryWrite {
@@ -525,6 +580,7 @@ internal class CallsPage(private val activity: MainActivity, private val forms: 
     }
 
     fun dialPad(prefill: String = "") {
+        search?.hideKeyboard()
         openPad?.dismiss()
         val token = activity.addCallToken
         val accounts = if (token == null) dialAccounts(activity) else {
@@ -535,7 +591,7 @@ internal class CallsPage(private val activity: MainActivity, private val forms: 
             }
             listOf(current)
         }
-        val pad = DialPad(ui, activity.tasks, prefill, activity.hasAccess(Manifest.permission.READ_CONTACTS),
+        val pad = DialPad(ui, prefill, activity.hasAccess(Manifest.permission.READ_CONTACTS),
             accounts, browsingContacts, ::selectContacts, adding) { number, account ->
             placeCall(number, selected = account, preferDefault = account == null)
         }
@@ -621,6 +677,6 @@ internal class CallsPage(private val activity: MainActivity, private val forms: 
 
     private data class CallsSnapshot(
         val calls: List<DeviceCall>, val deviceHistory: Boolean, val hasMore: Boolean,
-        val contacts: List<PhoneContact>, val contactNames: Map<String, String>
+        val contacts: List<PhoneContact>, val contactNames: Map<String, String>, val starts: Map<Char, Int>
     )
 }

@@ -32,17 +32,12 @@ internal class SmsConversations(private val activity: MainActivity) {
         }
     }
 
-    fun show(newMessage: () -> Unit): Boolean {
-        val opened = platformOr("Cannot mount the SMS conversation list", false) {
-            close()
-            val view = ConversationScreen(newMessage)
-            screen = view
-            if (!activity.attachSmsScreen(view.panel)) return@platformOr false
-            load()
-            true
-        }
-        if (!opened) close()
-        return opened
+    var query = ""
+
+    fun panel(): View = screen?.panel ?: ConversationScreen().also { screen = it }.panel
+
+    fun showOptions() {
+        screen?.showOptions()
     }
 
     fun refresh() {
@@ -52,7 +47,7 @@ internal class SmsConversations(private val activity: MainActivity) {
     }
 
     private fun load() {
-        val view = screen?.takeIf { it.panel.parent != null && !it.deleting } ?: return
+        val view = screen?.takeIf { it.panel.isAttachedToWindow && !it.deleting } ?: return
         val scheduled = platformOr("Cannot start loading SMS conversations", false) {
             loadThreads(view)
             true
@@ -81,9 +76,11 @@ internal class SmsConversations(private val activity: MainActivity) {
                 }
                 val threads = (local.orEmpty() + provider.orEmpty()).sortedByDescending { it.latest.timestamp }
                     .distinctBy { it.key }
-                val names = contactNames(threads.mapTo(mutableSetOf()) { it.key }, normalize)
-                val rows = threads.map { Conversation(it, names[it.key], preview(it.latest)) }
-                ConversationLoad(rows, read && provider == null, local == null)
+                val directory = contacts(normalize)
+                val rows = threads.map { Conversation(it.number, it.key, directory[it.key]?.name, preview(it.latest)) }
+                val existing = rows.mapTo(hashSetOf()) { it.key }
+                val index = ConversationIndex(rows, directory.values.filterNot { it.key in existing })
+                ConversationLoad(index, read && provider == null, local == null)
             }
             activity.runOnUiThread {
                 if (screen !== view || request != loadId || view.panel.parent == null || view.deleting ||
@@ -101,14 +98,16 @@ internal class SmsConversations(private val activity: MainActivity) {
         }
     }
 
-    private fun contactNames(keys: Set<String>, normalize: (String) -> String): Map<String, String> {
-        if (keys.isEmpty() || !activity.hasAccess(Manifest.permission.READ_CONTACTS)) return emptyMap()
+    private fun contacts(normalize: (String) -> String): Map<String, Conversation> {
+        if (!activity.hasAccess(Manifest.permission.READ_CONTACTS)) return emptyMap()
         return platformOr("Cannot find SMS contact names", emptyMap()) {
             buildMap {
                 for (person in readPhoneContacts(activity.contentResolver)) {
                     for (number in person.numbers) {
-                        val key = normalize(number)
-                        if (key in keys) putIfAbsent(key, person.name)
+                        val destination = smsPhoneNumber(number)?.takeIf(CallerSms::canSendTo) ?: continue
+                        val key = normalize(destination)
+                        if (key.isNotBlank()) putIfAbsent(key,
+                            Conversation(destination, key, person.name, "New message · $number", existing = false))
                     }
                 }
             }
@@ -139,28 +138,30 @@ internal class SmsConversations(private val activity: MainActivity) {
     }
 
     fun close() {
-        val previous = screen
+        loadId++
+        screen?.dispose()
         screen = null
         stopObserver()
-        if (previous != null) activity.detachSmsScreen(previous.panel)
     }
 
     fun handleBack(): Boolean {
         val view = screen ?: return false
-        if (!view.cancelSelection()) close()
-        return true
+        return view.cancelSelection() || view.search.clear()
     }
 
-    private inner class ConversationScreen(private val newMessage: () -> Unit) {
+    private inner class ConversationScreen {
         var deleting = false
             private set
         private var selected: MutableSet<String>? = null
         private val adapter = ConversationRows(ui)
-        private val header = ui.row().apply {
-            addView(ui.iconButton("Back to Inbox", "BACK") { close() })
-            addView(ui.horizontalSpace(9))
-            addView(ui.headline("SMS", 24), ui.weighted())
-            addView(ui.iconButton("SMS options", "MORE", ::showOptions))
+        private val lookup = SearchLookup()
+        private var index = ConversationIndex()
+        private var matched = emptyList<Conversation>()
+        private var matchCount = 0
+        private var displayedTerm = ""
+        val search = BottomSearch(ui, query, "Search messages, contacts or number") {
+            query = it
+            filter(keepPosition = false)
         }
         private val selectionBar = HistorySelectionBar(ui, ::endSelection, ::toggleAll, ::confirmDelete)
         private val notes = ui.button("My Notes · Note to Self") { activity.notes.show() }
@@ -176,47 +177,73 @@ internal class SmsConversations(private val activity: MainActivity) {
             }
             setOnItemLongClickListener { _, _, position, _ ->
                 val item = this@ConversationScreen.adapter.rows.getOrNull(position)
-                if (!deleting && item != null) {
+                if (!deleting && item != null && item.existing && displayedTerm == query.trim()) {
                     if (selected == null) selected = linkedSetOf()
-                    toggle(item.thread.key)
+                    toggle(item.key)
                 }
                 true
             }
         }
 
-        val panel = ui.fullScreenPanel(ui.col().apply {
+        val panel = ui.col().apply {
             accessibilityPaneTitle = "SMS conversations"
-            setPadding(ui.dp(14), ui.dp(8), ui.dp(14), ui.dp(8))
-            addView(header)
-            addView(selectionBar.view)
-            addView(ui.space(7))
-            addView(notes)
-            addView(access)
-            addView(ui.space(7))
-            addView(empty)
-            addView(ui.attachFastScroller(list, label = "Fast scroll SMS conversations"), LinearLayout.LayoutParams(-1, 0, 1f))
-        })
+            addView(ui.col().apply {
+                setPadding(ui.dp(16), ui.dp(6), ui.dp(16), 0)
+                addView(selectionBar.view)
+                addView(notes)
+                addView(access)
+                addView(ui.space(7))
+                addView(empty)
+                addView(ui.attachFastScroller(list, label = "Fast scroll SMS conversations"),
+                    LinearLayout.LayoutParams(-1, 0, 1f))
+            }, LinearLayout.LayoutParams(-1, 0, 1f))
+            addView(search.view)
+        }
+
+        fun dispose() {
+            lookup.cancel()
+            if (search.field.hasFocus()) search.hideKeyboard()
+        }
+
+        private fun filter(keepPosition: Boolean) {
+            lookup.cancel()
+            val current = index
+            val term = query.trim()
+            if (term.isEmpty()) {
+                display(current.rows, term, keepPosition)
+                return
+            }
+            lookup.submit({ current.search(term, identity::key) }) { rows ->
+                if (screen === this && current === index && query.trim() == term && !deleting) {
+                    display(rows, term, keepPosition)
+                }
+            }
+        }
+
+        private fun display(rows: List<Conversation>, term: String, keepPosition: Boolean) {
+            val first = list.firstVisiblePosition
+            val anchor = if (keepPosition) adapter.rows.getOrNull(first)?.key else null
+            val offset = list.getChildAt(0)?.top ?: 0
+            displayedTerm = term
+            matched = rows
+            matchCount = if (term.isEmpty()) rows.size else rows.count { it.existing }
+            selected?.retainAll(rows.filter { it.existing }.mapTo(mutableSetOf()) { it.key })
+            renderSelection()
+            val position = if (anchor == null) -1 else adapter.rows.indexOfFirst { it.key == anchor }
+            if (position >= 0) list.setSelectionFromTop(position, offset) else list.setSelection(0)
+        }
 
         fun replace(result: ConversationLoad, read: Boolean) {
-            val rows = result.rows
-            var restorePosition = -1
-            var offset = 0
-            if (adapter.rows != rows) {
-                val first = list.firstVisiblePosition
-                val anchor = adapter.rows.getOrNull(first)?.thread?.key
-                offset = list.getChildAt(0)?.top ?: 0
-                adapter.rows = rows
-                selected?.retainAll(rows.mapTo(mutableSetOf()) { it.thread.key })
-                restorePosition = rows.indexOfFirst { it.thread.key == anchor }
-            }
+            index = result.index
             access.removeAllViews()
             if (!read) access.addView(ui.button("Allow message history") { activity.askMessageHistory() })
+            if (!activity.hasAccess(Manifest.permission.READ_CONTACTS)) {
+                access.addView(ui.button("Allow contacts for search") { activity.askContacts() })
+            }
             if (result.deviceFailed) access.addView(ui.note("Android couldn’t load device SMS."))
             if (result.localFailed) access.addView(ui.note("PeaceMode couldn’t load its saved messages."))
             if (result.deviceFailed || result.localFailed) access.addView(ui.button("Retry loading messages") { refresh() })
-            updateEmpty()
-            renderSelection()
-            if (restorePosition >= 0) list.setSelectionFromTop(restorePosition, offset)
+            filter(keepPosition = true)
         }
 
         fun showLoadFailure() {
@@ -230,16 +257,17 @@ internal class SmsConversations(private val activity: MainActivity) {
             renderSelection()
         }
 
-        private fun showOptions() {
+        fun showOptions() {
+            if (selected != null || deleting) return
             ui.sheet("SMS options", ui.form(), actions = listOf(
                 SheetAction("New message") { menu ->
                     menu.dismiss()
-                    close()
-                    newMessage()
+                    search.clear()
+                    search.focus()
                 },
                 SheetAction("Select conversations") { menu ->
                     menu.dismiss()
-                    if (adapter.rows.isNotEmpty()) {
+                    if (matchCount > 0 && displayedTerm == query.trim()) {
                         selected = linkedSetOf()
                         renderSelection()
                     }
@@ -249,9 +277,14 @@ internal class SmsConversations(private val activity: MainActivity) {
         }
 
         private fun openOrSelect(row: Conversation) {
-            if (deleting) return
-            if (selected == null) activity.openSms(row.thread.number, row.name)
-            else toggle(row.thread.key)
+            if (deleting || displayedTerm != query.trim()) return
+            if (selected != null) {
+                if (row.existing) toggle(row.key)
+                return
+            }
+            search.hideKeyboard()
+            if (row.existing && !CallerSms.canSendTo(row.number)) activity.showSenderHistory(row.number, row.key)
+            else activity.openSms(row.number, row.name)
         }
 
         private fun toggle(key: String) {
@@ -263,7 +296,7 @@ internal class SmsConversations(private val activity: MainActivity) {
         private fun toggleAll() {
             val keys = selected ?: return
             if (keys.size == adapter.rows.size) keys.clear()
-            else for (row in adapter.rows) keys.add(row.thread.key)
+            else for (row in adapter.rows) keys.add(row.key)
             renderSelection()
         }
 
@@ -282,16 +315,20 @@ internal class SmsConversations(private val activity: MainActivity) {
         private fun renderSelection() {
             val keys = selected
             val selecting = keys != null
-            header.visibility = if (selecting) View.GONE else View.VISIBLE
-            notes.visibility = header.visibility
-            access.visibility = header.visibility
-            selectionBar.show(keys?.size, adapter.rows.size, deleting)
+            notes.visibility = if (selecting) View.GONE else View.VISIBLE
+            access.visibility = notes.visibility
+            if (selecting && search.field.hasFocus()) search.hideKeyboard()
+            search.field.isEnabled = !selecting
+            selectionBar.show(keys?.size, matchCount, deleting)
             adapter.selected = keys
+            // New recipients are suggestions, never deletion targets.
+            adapter.rows = if (selecting && matchCount != matched.size) matched.filter { it.existing } else matched
             adapter.notifyDataSetChanged()
+            updateEmpty()
         }
 
         private fun updateEmpty() {
-            empty.text = "No SMS conversations yet."
+            empty.text = if (query.isBlank()) "No SMS conversations yet." else "No matching messages or contacts."
             empty.visibility = if (adapter.rows.isEmpty()) View.VISIBLE else View.GONE
         }
 
@@ -312,6 +349,7 @@ internal class SmsConversations(private val activity: MainActivity) {
 
         private fun delete(keys: Set<String>) {
             if (deleting) return
+            lookup.cancel()
             deleting = true
             loadId++
             renderSelection()
@@ -329,9 +367,10 @@ internal class SmsConversations(private val activity: MainActivity) {
                     if (screen === this && panel.parent != null) {
                         deleting = false
                         if (deleted) {
-                            adapter.rows = adapter.rows.filterNot { it.thread.key in keys }
-                            updateEmpty()
-                            endSelection()
+                            index = index.copy(rows = index.rows.filterNot { it.key in keys })
+                            selected = null
+                            display(matched.filterNot { it.key in keys }, displayedTerm, keepPosition = true)
+                            refresh()
                             if (!removedFiles) activity.toast("Attachment cleanup will retry.")
                         } else {
                             renderSelection()
@@ -346,9 +385,7 @@ internal class SmsConversations(private val activity: MainActivity) {
     }
 }
 
-private data class ConversationLoad(val rows: List<Conversation>, val deviceFailed: Boolean, val localFailed: Boolean)
-
-private data class Conversation(val thread: RecentSmsThread, val name: String?, val preview: String)
+private data class ConversationLoad(val index: ConversationIndex, val deviceFailed: Boolean, val localFailed: Boolean)
 
 private class ConversationRows(private val ui: PeaceUi) : BaseAdapter() {
     var rows = emptyList<Conversation>()
@@ -361,7 +398,7 @@ private class ConversationRows(private val ui: PeaceUi) : BaseAdapter() {
     override fun getView(position: Int, convertView: View?, parent: ViewGroup): View {
         val entry = getItem(position)
         val row = convertView as? ConversationRow ?: ConversationRow(ui)
-        row.bind(entry, selected?.contains(entry.thread.key))
+        row.bind(entry, selected?.contains(entry.key))
         return row
     }
 }
@@ -400,7 +437,7 @@ private class ConversationRow(private val ui: PeaceUi) : LinearLayout(ui.activit
     }
 
     fun bind(row: Conversation, checked: Boolean?) {
-        val name = row.name ?: row.thread.number
+        val name = row.name ?: row.number
         title.text = name
         detail.text = row.preview
         checkbox.visibility = if (checked == null) View.GONE else View.VISIBLE

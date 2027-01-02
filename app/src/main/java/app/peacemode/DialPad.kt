@@ -16,8 +16,8 @@ import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
-import java.util.concurrent.ExecutorService
-import java.util.concurrent.Future
+import android.content.ClipboardManager
+import android.widget.FrameLayout
 import kotlin.math.roundToInt
 
 // Scale the portrait keypad from the stock 932 px wide layout. The readout and
@@ -50,6 +50,25 @@ internal fun dialDeleteFrom(length: Int, clearAll: Boolean) =
 private const val MAX_MATCHES = 4
 private const val MAX_DIGITS = 40
 
+/** Accept one formatted number, never silently join lines, truncate, or dial pasted content. */
+internal fun pastedDialNumber(raw: CharSequence?): String? {
+    if (raw == null || raw.length > 256) return null
+    val text = raw.toString().trim()
+    val value = if (text.startsWith("tel:", ignoreCase = true)) text.drop(4) else text
+    val digits = StringBuilder()
+    for (c in value) {
+        when {
+            c.isDigit() -> digits.append(c.digitToInt())
+            (c == '+' || c == '＋') && digits.isEmpty() -> digits.append('+')
+            c == '*' || c == '#' -> digits.append(c)
+            c in " ().-\u00a0\u2007\u2009\u202f\u2010\u2011\u2012\u2013\u2014\u2212\u200e\u200f\u200b" -> Unit
+            else -> return null
+        }
+        if (digits.length > MAX_DIGITS) return null
+    }
+    return digits.toString().takeIf { it.any(Char::isDigit) }
+}
+
 internal fun dialPadMatches(contacts: List<PhoneContact>, query: String): List<Pair<String, String>> {
     if (query.isBlank()) return emptyList()
     val matches = mutableListOf<Pair<String, String>>()
@@ -68,7 +87,6 @@ internal fun dialSuggestionNumber(
 
 internal class DialPad(
     private val ui: PeaceUi,
-    private val tasks: ExecutorService,
     prefill: String,
     private val contactsEnabled: Boolean,
     private val accounts: List<DialAccount>,
@@ -80,7 +98,9 @@ internal class DialPad(
     private var dialog: Dialog? = null
     private var submitted = false
     private var contacts = emptyList<PhoneContact>()
-    private var lookup: Future<*>? = null
+    private val lookup = SearchLookup()
+    private val clipboard = context.getSystemService(ClipboardManager::class.java)
+    private val clipboardListener = ClipboardManager.OnPrimaryClipChangedListener { updatePaste() }
     private var generation = 0
     private var shownGeneration = 0
     private var displayed = emptyList<Pair<String, String>>()
@@ -100,21 +120,61 @@ internal class DialPad(
         includeFontPadding = false
         setSelection(length())
         isFocusableInTouchMode = false
+        isFocusable = false
         onPeaceClick { dial(text.toString()) }
         onPeaceLongClick {
             val value = text.toString().trim()
-            if (adding || value.none(Char::isDigit) || '*' in value || '#' in value) return@onPeaceLongClick false
             val menu = android.widget.PopupMenu(context, this)
-            menu.menu.add("Edit contact photo").setOnMenuItemClickListener { editContactPhoto(value); true }
-            menu.menu.add("Copy").setOnMenuItemClickListener {
-                context.getSystemService(android.content.ClipboardManager::class.java)
-                    ?.setPrimaryClip(android.content.ClipData.newPlainText("Number", value))
-                true
+            if (!adding && value.any(Char::isDigit) && '*' !in value && '#' !in value) {
+                menu.menu.add("Edit contact photo").setOnMenuItemClickListener { editContactPhoto(value); true }
             }
-            menu.menu.add("Paste").setOnMenuItemClickListener { onTextContextMenuItem(android.R.id.paste) }
-            menu.show()
+            if (value.isNotEmpty()) {
+                menu.menu.add("Copy").setOnMenuItemClickListener {
+                    clipboard?.setPrimaryClip(android.content.ClipData.newPlainText("Number", value))
+                    true
+                }
+            }
+            if (clipboardNumber() != null) {
+                menu.menu.add("Paste").setOnMenuItemClickListener { pasteNumber(); true }
+            }
+            if (menu.menu.size() != 0) menu.show()
+            else Toast.makeText(context, "Copy a phone number to paste it here", Toast.LENGTH_SHORT).show()
             true
         }
+    }
+
+    private val paste = ui.button("Paste") { pasteNumber() }.apply {
+        visibility = GONE
+        background = ui.ripple(ui.palette.raised, 24, ui.palette.line)
+        setPadding(ui.dp(4), 0, ui.dp(4), 0)
+        fitLabel(14)
+    }
+
+    private fun clipboardNumber(): String? = try {
+        val clip = clipboard?.primaryClip
+        if (clip == null || clip.itemCount != 1) null else pastedDialNumber(clip.getItemAt(0).text)
+    } catch (_: RuntimeException) {
+        null
+    }
+
+    private fun pasteNumber() {
+        val value = clipboardNumber() ?: run { updatePaste(); return }
+        number.setText(value)
+        number.setSelection(number.length())
+    }
+
+    private fun updatePaste() {
+        if (!hasWindowFocus() || dialog?.isShowing != true) return
+        val visible = clipboardNumber() != null
+        paste.visibility = if (visible) VISIBLE else GONE
+        val inset = ui.dp(if (visible) 82 else 16)
+        number.setPadding(inset, 0, inset, 0)
+        updateDisplay()
+    }
+
+    override fun onWindowFocusChanged(hasWindowFocus: Boolean) {
+        super.onWindowFocusChanged(hasWindowFocus)
+        if (hasWindowFocus) updatePaste()
     }
 
     private val backspace = ui.iconButton("Delete last digit, hold to clear number", "DELETE") {
@@ -158,13 +218,17 @@ internal class DialPad(
     private val readoutPane = object : LinearLayout(ui.activity) {
         init {
             orientation = VERTICAL
-            addView(number, LayoutParams(MATCH_PARENT, 0))
+            addView(FrameLayout(ui.activity).apply {
+                addView(number, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                addView(paste, FrameLayout.LayoutParams(ui.dp(66), ui.dp(48), Gravity.CENTER_VERTICAL or Gravity.END)
+                    .apply { marginEnd = ui.dp(10) })
+            }, LayoutParams(MATCH_PARENT, 0))
             addView(results, LayoutParams(MATCH_PARENT, 0, 1f))
         }
 
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             val top = dialReadoutHeight(MeasureSpec.getSize(heightMeasureSpec), ui::dp)
-            number.layoutParams.height = top
+            getChildAt(0).layoutParams.height = top
             fitNumber(MeasureSpec.getSize(widthMeasureSpec), top)
             super.onMeasure(widthMeasureSpec, heightMeasureSpec)
         }
@@ -187,7 +251,7 @@ internal class DialPad(
 
     private fun updateDisplay() {
         val filled = number.length() > 0
-        readoutPane.setBackgroundColor(if (filled) ui.palette.background else Color.TRANSPARENT)
+        readoutPane.setBackgroundColor(if (filled || paste.visibility == VISIBLE) ui.palette.background else Color.TRANSPARENT)
         number.contentDescription = if (filled) "Call ${number.text}" else "Dial a number"
         backspace.isEnabled = filled
         backspace.alpha = if (filled) 1f else .35f
@@ -366,10 +430,13 @@ internal class DialPad(
         submitted = false
         dialog = ui.dialPadSheet(this, readoutPane) {
             generation++
-            lookup?.cancel(true)
+            lookup.cancel()
+            clipboard?.removePrimaryClipChangedListener(clipboardListener)
             dialog = null
             onDismiss()
         }
+        clipboard?.addPrimaryClipChangedListener(clipboardListener)
+        updatePaste()
         updateContacts(initial)
     }
 
@@ -384,22 +451,15 @@ internal class DialPad(
 
     private fun refreshMatches() {
         val request = ++generation
-        lookup?.cancel(true)
+        lookup.cancel()
         val query = number.text.toString()
         if (dialog?.isShowing != true) return
-        if (query.isBlank() || contacts.isEmpty()) {
-            showMatches(emptyList())
-            return
-        }
-
         results.visibility = GONE
-        // Keep phone-number normalization and T9 searches off the input thread.
+        displayed = emptyList()
         val current = contacts
-        lookup = tasks.submit {
-            val matches = dialPadMatches(current, query)
-            ui.activity.runOnUiThread {
-                if (request == generation && dialog?.isShowing == true) showMatches(matches)
-            }
+        if (query.isBlank() || current.isEmpty()) return
+        lookup.submit({ dialPadMatches(current, query) }) { matches ->
+            if (request == generation && dialog?.isShowing == true) showMatches(matches)
         }
     }
 

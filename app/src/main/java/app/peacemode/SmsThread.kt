@@ -75,26 +75,34 @@ internal fun matchDeletedSmsMirrors(
 internal fun mergeSmsHistory(provider: List<SmsMessage>, local: List<ChatMessage>): List<SmsMessage> {
     val matchedStates = setOf(SmsReplyStatus.SENT, SmsReplyStatus.DELIVERED, SmsReplyStatus.DELIVERY_FAILED,
         SmsReplyStatus.QUEUED, SmsReplyStatus.SENDING)
-    val unmatched = local.indices.filter {
-        val row = local[it]
-        row.mirroredSmsBody != null && (row.status in matchedStates || row.status == SmsReplyStatus.FAILED && row.partsSent > 0)
-    }.toMutableList()
+    // Look up only the nearest sent copy with this body, even in a long conversation.
+    val unmatched = mutableMapOf<String, java.util.TreeMap<Long, ArrayDeque<Int>>>()
+    local.forEachIndexed { index, row ->
+        val body = row.mirroredSmsBody ?: return@forEachIndexed
+        if (row.status in matchedStates || row.status == SmsReplyStatus.FAILED && row.partsSent > 0) {
+            unmatched.getOrPut(body) { java.util.TreeMap() }
+                .getOrPut(row.time) { ArrayDeque() }.addLast(index)
+        }
+    }
     val linked = mutableMapOf<Int, Long>()
     val providerOnly = provider.filter { message ->
         if (!message.sent) return@filter true
-        val match = unmatched.filter { local[it].mirroredSmsBody == message.body }
-            .minByOrNull { abs(local[it].time - message.timestamp) }
+        val times = unmatched[message.body] ?: return@filter true
+        val match = listOfNotNull(times.floorEntry(message.timestamp)?.value?.first(),
+            times.ceilingEntry(message.timestamp)?.value?.first()).minWithOrNull(
+                compareBy<Int> { abs(local[it].time - message.timestamp) }.thenBy { it }
+            )
         if (match == null || abs(local[match].time - message.timestamp) > SMS_MIRROR_WINDOW) true
         else {
-            unmatched.remove(match)
+            val queue = times.getValue(local[match].time)
+            queue.removeFirst()
+            if (queue.isEmpty()) times.remove(local[match].time)
             message.deviceId?.let { linked[match] = it }
             false
         }
     }
-    val messages = (providerOnly + local.mapIndexed { index, row -> row.toBubble().copy(deviceId = linked[index]) })
+    return (providerOnly + local.mapIndexed { index, row -> row.toBubble().copy(deviceId = linked[index]) })
         .sortedBy { it.timestamp }
-    val (pending, history) = messages.partition { it.status == SmsReplyStatus.DRAFT || it.status == SmsReplyStatus.SCHEDULED }
-    return (history.takeLast(60) + pending).sortedBy { it.timestamp }
 }
 
 internal fun canClearScheduledDraft(original: String, current: String, attachment: Boolean) =
@@ -133,6 +141,13 @@ internal fun smsDestination(address: String, simCountry: String?): String? {
     return number
 }
 
+// Keep non-replyable sender IDs (including bank and OTP senders) out of the phone-number namespace.
+internal fun smsHistoryKey(address: String, normalize: (String) -> String): String {
+    val sender = address.trim()
+    if (sender.isEmpty()) return ""
+    return smsPhoneNumber(sender)?.let(normalize) ?: "sender:$sender"
+}
+
 internal fun readRecentSms(
     resolver: ContentResolver, key: String, normalize: (String) -> String, now: Long, chat: ChatStore
 ): List<SmsMessage>? {
@@ -140,9 +155,9 @@ internal fun readRecentSms(
     val normalized = mutableMapOf<String, String>()
     return deviceSmsRows(resolver)?.use { rows ->
         buildList {
-            while (size < 60 && rows.moveToNext()) {
+            while (rows.moveToNext()) {
                 val address = rows.getString(0) ?: continue
-                if (normalized.getOrPut(address) { normalize(address) } != key ||
+                if (normalized.getOrPut(address) { smsHistoryKey(address, normalize) } != key ||
                     !visibility.includes(rows.getLong(5), key, rows.getLong(2))) continue
                 add(rows.readDeviceMessage())
             }
@@ -154,14 +169,15 @@ internal fun readSmsConversations(
     resolver: ContentResolver, normalize: (String) -> String, now: Long, chat: ChatStore
 ): List<RecentSmsThread>? {
     val visibility = reconcileDeletedSms(resolver, normalize, chat.smsVisibility(null, now), chat)
+    val normalized = mutableMapOf<String, String>()
     return deviceSmsRows(resolver)?.use { rows ->
         val seen = mutableSetOf<String>()
         buildList {
             while (rows.moveToNext()) {
-                val number = rows.getString(0)?.let(::smsPhoneNumber) ?: continue
-                val key = normalize(number)
+                val address = rows.getString(0) ?: continue
+                val key = normalized.getOrPut(address) { smsHistoryKey(address, normalize) }
                 if (key.isBlank() || !visibility.includes(rows.getLong(5), key, rows.getLong(2)) || !seen.add(key)) continue
-                add(RecentSmsThread(number, key, rows.readDeviceMessage()))
+                add(RecentSmsThread(smsPhoneNumber(address) ?: address.trim(), key, rows.readDeviceMessage()))
             }
         }
     }
@@ -187,7 +203,7 @@ private fun readSmsIdsForThreads(
         buildSet {
             while (rows.moveToNext()) {
                 val address = rows.getString(0) ?: continue
-                if (normalized.getOrPut(address) { normalize(address) } in keys) add(rows.getLong(1))
+                if (normalized.getOrPut(address) { smsHistoryKey(address, normalize) } in keys) add(rows.getLong(1))
             }
         }
     }.orEmpty()
@@ -206,7 +222,7 @@ private fun reconcileDeletedSms(
             arrayOf(Sms.MESSAGE_TYPE_SENT.toString(), range.first.toString(), range.last.toString()), null)?.use { rows ->
             buildList {
                 while (rows.moveToNext()) {
-                    val key = rows.getString(0)?.let(normalize) ?: continue
+                    val key = rows.getString(0)?.let { smsHistoryKey(it, normalize) } ?: continue
                     val pending = groups[key] ?: continue
                     val time = rows.getLong(2)
                     val id = rows.getLong(3)

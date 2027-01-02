@@ -42,12 +42,20 @@ internal fun <T : Any> bindSmsRoute(
     return verified(null) { system }?.takeIf { choices.isEmpty() || it.id in choices }
 }
 
+// An explicit choice belongs to this conversation. Never replace it with a different default.
+internal fun chatSimId(active: List<SmsAccount>, chosen: Int?, resolved: Int?): Int? =
+    if (chosen == null) resolved?.takeIf(::usableSmsId)
+    else chosen.takeIf { id -> usableSmsId(id) && (active.isEmpty() || active.any { it.id == id }) && resolved == id }
+
+internal const val CHAT_SIM_PREFIX = "chat-sim-"
+
 internal const val FALLBACK_PREFIX = "sim-retry-"
 internal const val SCHEDULED_PREFIX = "scheduled-"
 internal const val QUICK_REPLY_PREFIX = "quick-reply-"
 
 internal fun pinnedSmsAttempt(attempt: String?) =
-    attempt?.startsWith(SCHEDULED_PREFIX) == true || attempt?.startsWith(QUICK_REPLY_PREFIX) == true
+    attempt?.startsWith(SCHEDULED_PREFIX) == true || attempt?.startsWith(QUICK_REPLY_PREFIX) == true ||
+        attempt?.startsWith(CHAT_SIM_PREFIX) == true
 
 internal fun scheduledSimMatches(requested: Int?, resolved: Int?) =
     requested != null && usableSmsId(requested) && requested == resolved

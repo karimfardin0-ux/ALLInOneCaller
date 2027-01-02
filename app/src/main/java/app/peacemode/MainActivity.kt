@@ -22,7 +22,6 @@ import android.view.Gravity
 import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
-import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
@@ -39,7 +38,7 @@ import java.util.concurrent.Executors
 internal enum class Page(val title: String, val tab: String, val icon: String) {
     HOME("PeaceMode", "Focus", "SHIELD"),
     CIRCLE("Priority Circle", "Circle", "CIRCLE"),
-    INBOX("Inbox", "Inbox", "INBOX"),
+    INBOX("SMS", "SMS", "MESSAGE"),
     CALLS("Calls", "Calls", "PHONE"),
     CLOCK("Clock", "Clock", "CLOCK"),
     CONTACT_RULE("Single-contact calls", "", "CIRCLE"),
@@ -56,7 +55,7 @@ class MainActivity : Activity() {
     internal val tasks = Executors.newSingleThreadExecutor()
     private lateinit var forms: PeaceForms
     private lateinit var callsPage: CallsPage
-    private lateinit var inboxMessages: InboxMessages
+    private lateinit var inboxMessages: SmsConversations
     // An add-call picker is a separate MainActivity instance in the in-call task.
     // It can never fall through to ordinary dialing, even if the held line disappears.
     internal var addCallToken: String? = null
@@ -64,9 +63,7 @@ class MainActivity : Activity() {
     private var page = Page.HOME
     private val pageHost by lazy { FrameLayout(this) }
     private var pageRoot: View? = null
-    private var smsScreen: View? = null
     private var smsThread: View? = null
-    private var restoreSmsScreen = false
     private var active: Session? = null
     private var screenScroll: ScrollView? = null
     private val warmTabs = mutableMapOf<Page, WarmTab>()
@@ -77,7 +74,6 @@ class MainActivity : Activity() {
     private var heartbeat = 0
     private var statisticsDays = 7
     private var customDates: Pair<LocalDate, LocalDate>? = null
-    private var inboxLimit = 50
     private var audioMode: String? = null
     private var contactAccessRequest: (() -> Unit)? = null
     private var callHistoryAccessRequest: (() -> Unit)? = null
@@ -98,11 +94,7 @@ class MainActivity : Activity() {
                 previewAttachment = null
             }
         }
-        inboxMessages.refreshThreads()
-        if (page == Page.INBOX && currentFocus !is EditText && !isFinishing && !isDestroyed) {
-            warmTabs.remove(Page.INBOX)
-            render(keepScroll = true)
-        } else if (page != Page.INBOX) warmTabs.remove(Page.INBOX)
+        inboxMessages.refresh()
     }
     private var restoredSmsDraft: SmsDraft? = null
     private var contactReplyDraft: Pair<List<String>, String>? = null
@@ -160,10 +152,9 @@ class MainActivity : Activity() {
             audio = GreetingAudio(this) { message -> runOnUiThread { toast(message) } }
             forms = PeaceForms(this)
             callsPage = CallsPage(this, forms)
-            inboxMessages = InboxMessages(this)
+            inboxMessages = SmsConversations(this)
             addCallToken = intent.getStringExtra(InCallActivity.EXTRA_ADD_CALL_MODE)
             page = if (addCallToken != null) Page.CALLS else savedInstanceState?.getString("page")?.let { runCatching { Page.valueOf(it) }.getOrNull() } ?: Page.HOME
-            restoreSmsScreen = savedInstanceState?.getBoolean("sms_screen") == true
             settingsQuery = savedInstanceState?.getString("settings_query").orEmpty()
             audioMode = savedInstanceState?.getString("audio_mode")
             inboxMessages.query = savedInstanceState?.getString("inbox_message_search").orEmpty()
@@ -199,7 +190,6 @@ class MainActivity : Activity() {
         launchStep {
             active = engine.refresh(force = true)
             unreadCalls = engine.store.unread()
-            inboxMessages.invalidateContacts()
             warmTabs.clear()
             render(keepScroll = true)
             if (page == Page.CLOCK) clockRecorderPage.onHostResume()
@@ -209,16 +199,12 @@ class MainActivity : Activity() {
                 if (addCallToken == null) handleLaunch(intent)
             }
             if (page == Page.CALLS) refreshCalls()
-            if (restoreSmsScreen) {
-                restoreSmsScreen = false
-                if (page == Page.INBOX) inboxMessages.showThreads()
-            }
             val restored = restoredSmsDraft
             if (restored != null) {
                 restoredSmsDraft = null
                 openSms(restored.number, restored.name, restored.text, restored.sim, restored.attachment)
             } else smsComposer?.refreshAccess()
-            inboxMessages.refreshThreads()
+            inboxMessages.refresh()
             recordingsSettings.onHostResume()
             CallerSms.observers.add(inboxSmsObserver)
             MediaRelay.settingsObservers.add(mediaSettingsObserver)
@@ -259,16 +245,15 @@ class MainActivity : Activity() {
         recordingsSettings.close()
         clockRecorderPage.close()
         smsComposer?.close()
-        if (::inboxMessages.isInitialized) inboxMessages.closeThreads()
+        if (::inboxMessages.isInitialized) inboxMessages.close()
         if (::audio.isInitialized) audio.pause()
-        if (::callsPage.isInitialized) callsPage.closeDialPad()
+        if (::callsPage.isInitialized) callsPage.release()
         tasks.shutdown()
         super.onDestroy()
     }
 
     override fun onSaveInstanceState(outState: Bundle) {
         outState.putString("page", page.name)
-        outState.putBoolean("sms_screen", smsScreen != null)
         outState.putString("settings_query", settingsQuery)
         outState.putString("audio_mode", audioMode)
         if (::callsPage.isInitialized) outState.putBoolean("browsing_contacts", callsPage.browsingContacts)
@@ -297,7 +282,7 @@ class MainActivity : Activity() {
     @Deprecated("Used for the platform back action on Android 10 and later.")
     override fun onBackPressed() {
         smsComposer?.let { it.back(); return }
-        if (::inboxMessages.isInitialized && inboxMessages.handleThreadsBack()) return
+        if (page == Page.INBOX && ::inboxMessages.isInitialized && inboxMessages.handleBack()) return
         if (page == Page.CALLS && ::callsPage.isInitialized &&
             (callsPage.cancelSelection() || callsPage.clearSearch())) return
         if (page == Page.CLOCK && recordingsSettings.cancelSelection()) return
@@ -438,9 +423,11 @@ class MainActivity : Activity() {
         val changed = oldPage != destination
         if (changed || destination == Page.INBOX) smsComposer?.close()
         if (changed && oldPage == Page.CLOCK) clockRecorderPage.onPageHidden()
-        if (changed && oldPage == Page.INBOX) inboxMessages.closeThreads()
-        if (changed && oldPage == Page.CALLS) callsPage.cancelSelection()
-        if (destination == Page.INBOX && changed) inboxLimit = 50
+        if (changed && oldPage == Page.INBOX) inboxMessages.close()
+        if (changed && oldPage == Page.CALLS) {
+            callsPage.cancelSelection()
+            callsPage.clearSearch(onlyFocused = true)
+        }
         if (oldPage == Page.CONTACT_RULE && changed) contactReplyDraft = null
         page = destination
         val from = mainTabs.indexOf(oldPage)
@@ -483,13 +470,19 @@ class MainActivity : Activity() {
         keepScroll: Boolean = false, reuseTab: Boolean = false, direction: Int = 0, draggedTab: WarmTab? = null
     ) {
         val oldScroll = if (keepScroll) screenScroll?.scrollY ?: 0 else 0
-        val root = ui.col().apply { setBackgroundColor(palette.background) }
+        val root = ui.col().apply {
+            setBackgroundColor(palette.background)
+            isFocusableInTouchMode = true
+        }
+        val navigation = ui.col()
         if (Build.VERSION.SDK_INT >= 30) {
             var searchKeyboardVisible = false
             root.setOnApplyWindowInsetsListener { view, insets ->
                 val safe = insets.getInsets(WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout())
                 val keyboard = insets.getInsets(WindowInsets.Type.ime())
                 val keyboardVisible = insets.isVisible(WindowInsets.Type.ime())
+                navigation.visibility = if (keyboardVisible && (page == Page.CALLS || page == Page.INBOX))
+                    View.GONE else View.VISIBLE
                 // Some gesture keyboards consume Back without sending a key event.
                 if (searchKeyboardVisible && !keyboardVisible && page == Page.CALLS && view.hasWindowFocus()) {
                     view.post {
@@ -499,6 +492,13 @@ class MainActivity : Activity() {
                 }
                 searchKeyboardVisible = keyboardVisible && page == Page.CALLS
                 view.setPadding(safe.left, safe.top, safe.right, maxOf(safe.bottom, keyboard.bottom))
+                insets
+            }
+        } else if (page == Page.CALLS || page == Page.INBOX) {
+            // On API 29 adjustResize already removes the IME height.
+            androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(root) { _, insets ->
+                navigation.visibility = if (insets.isVisible(androidx.core.view.WindowInsetsCompat.Type.ime()))
+                    View.GONE else View.VISIBLE
                 insets
             }
         }
@@ -554,18 +554,20 @@ class MainActivity : Activity() {
         )
         root.addView(section, LinearLayout.LayoutParams(-1, 0, 1f))
         if (addCallToken == null) {
-            root.addView(ui.rule())
-            root.addView(FrameLayout(this).apply {
+            navigation.addView(ui.rule())
+            navigation.addView(FrameLayout(this).apply {
                 addView(bottomBar(), FrameLayout.LayoutParams(-1, -2))
                 addView(indicator, FrameLayout.LayoutParams(-1, ui.dp(3), Gravity.TOP))
             })
+            root.addView(navigation)
         }
         if (pageHost.parent == null) setContentView(pageHost)
         pageRoot?.let(pageHost::removeView)
         pageRoot = root
-        root.visibility = if (smsScreen == null && smsThread == null) View.VISIBLE else View.GONE
+        root.visibility = if (smsThread == null) View.VISIBLE else View.GONE
         pageHost.addView(root, 0, FrameLayout.LayoutParams(-1, -1))
         root.requestApplyInsets()
+        if (page == Page.INBOX) inboxMessages.refresh()
         if (oldScroll > 0) tab.scroll?.let { scroll -> scroll.post { scroll.scrollTo(0, oldScroll) } }
         if (direction != 0) {
             val logical = if (root.layoutDirection == View.LAYOUT_DIRECTION_RTL) -direction else direction
@@ -600,7 +602,6 @@ class MainActivity : Activity() {
         val contactsBrowser = destination == Page.CALLS && callsPage.browsingContacts
         val bottomPadding = when {
             contactsBrowser || destination == Page.CLOCK -> 0
-            destination == Page.INBOX -> INBOX_ACTION_SIZE + INBOX_ACTION_MARGIN + 12
             destination == Page.CALLS -> 90
             else -> 24
         }
@@ -608,20 +609,19 @@ class MainActivity : Activity() {
         val body = ui.col().apply {
             setPaddingRelative(ui.dp(20), ui.dp(8), ui.dp(if (recents) 26 else 20), ui.dp(bottomPadding))
         }
-        var inboxSearch: EditText? = null
         when (destination) {
             Page.HOME -> home(body)
             Page.CIRCLE -> contacts(body)
-            Page.INBOX -> inboxSearch = inbox(body, if (page == Page.INBOX) inboxLimit else 50)
+            Page.INBOX -> Unit
             Page.CALLS -> callsPage.show(body)
             Page.CLOCK -> clockRecorderPage.install(body)
             Page.CONTACT_RULE -> contactRule(body)
             Page.SETTINGS -> settings(body)
         }
-        val scroll = if (contactsBrowser || destination == Page.CLOCK) null else ui.scroll(body)
+        val scroll = if (contactsBrowser || destination == Page.CLOCK || destination == Page.INBOX) null else ui.scroll(body)
         val content = when (destination) {
-            Page.CALLS -> if (contactsBrowser) body else callsPage.recentsViewport(requireNotNull(scroll))
-            Page.INBOX -> inboxViewport(requireNotNull(scroll), requireNotNull(inboxSearch))
+            Page.CALLS -> callsPage.viewport(body, scroll)
+            Page.INBOX -> inboxMessages.panel()
             Page.CLOCK -> body
             else -> ui.attachFastScroller(requireNotNull(scroll))
         }
@@ -652,6 +652,10 @@ class MainActivity : Activity() {
             return@apply
         }
         addView(ui.headline(page.title, if (page == Page.HOME) 24 else 25), ui.weighted())
+        if (page == Page.INBOX) {
+            addView(ui.iconButton("SMS options", "MORE") { inboxMessages.showOptions() })
+            addView(ui.horizontalSpace(6))
+        }
         if (page == Page.CALLS && !callsPage.browsingContacts) {
             addView(ui.iconButton("Call history options", "MORE") { callsPage.showHistoryMenu() })
             addView(ui.horizontalSpace(6))
@@ -671,7 +675,7 @@ class MainActivity : Activity() {
                 isSelected = selected
                 background = ui.ripple(if (selected) palette.accentSurface else palette.background, 13)
                 minimumHeight = ui.dp(52)
-                contentDescription = if (destination == Page.INBOX && unread > 0) "Inbox, $unread unread" else destination.tab
+                contentDescription = if (destination == Page.CALLS && unread > 0) "Calls, $unread unread" else destination.tab
                 importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
                 with(ui) { makeButton { if (page != destination) navigate(destination) } }
                 addView(ui.glyph(destination.icon, color), LinearLayout.LayoutParams(ui.dp(21), ui.dp(21)))
@@ -992,38 +996,6 @@ class MainActivity : Activity() {
         addView(save)
     }
 
-    private fun inboxViewport(scroll: ScrollView, search: EditText) = FrameLayout(this).apply {
-        addView(ui.attachFastScroller(scroll, bottomInset = INBOX_ACTION_SIZE + INBOX_ACTION_MARGIN + 6),
-            FrameLayout.LayoutParams(-1, -1))
-        fun position(edge: Int) = FrameLayout.LayoutParams(ui.dp(INBOX_ACTION_SIZE), ui.dp(INBOX_ACTION_SIZE),
-            Gravity.BOTTOM or edge).apply {
-            marginStart = ui.dp(20)
-            marginEnd = ui.dp(20)
-            bottomMargin = ui.dp(INBOX_ACTION_MARGIN)
-        }
-        val smsError = ui.note("Couldn’t open SMS conversations. Tap SMS to retry.").apply {
-            background = ui.shape(palette.surface, 12, palette.line)
-            setPadding(ui.dp(12), ui.dp(9), ui.dp(12), ui.dp(9))
-            accessibilityLiveRegion = View.ACCESSIBILITY_LIVE_REGION_POLITE
-            visibility = View.GONE
-        }
-        addView(smsError, FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM).apply {
-            marginStart = ui.dp(20)
-            marginEnd = ui.dp(20)
-            bottomMargin = ui.dp(INBOX_ACTION_SIZE + INBOX_ACTION_MARGIN + 6)
-        })
-        addView(ui.floatingButton("SMS", "MESSAGE", showLabel = true) {
-            val opened = platformOr("Cannot open the SMS conversations view", false) { inboxMessages.showThreads(search) }
-            if (!opened) inboxMessages.closeThreads()
-            smsError.visibility = if (opened) View.GONE else View.VISIBLE
-        },
-            position(Gravity.START))
-        addView(ui.floatingButton("New message", "PLUS") {
-            scroll.smoothScrollTo(0, 0)
-            inboxMessages.focusSearch(search)
-        }, position(Gravity.END))
-    }
-
     internal fun attachSmsThread(view: View) {
         check(pageRoot?.parent === pageHost && !isFinishing && !isDestroyed)
         val previous = smsThread
@@ -1032,9 +1004,6 @@ class MainActivity : Activity() {
         previous?.let(pageHost::removeView)
         smsThread = view
         pageRoot?.visibility = View.GONE
-        // Retain the list and its scroll position, but take its toolbar out
-        // of the activity hierarchy while a person's conversation is open.
-        smsScreen?.takeIf { it.parent === pageHost }?.let(pageHost::removeView)
         view.requestFocus()
         view.requestApplyInsets()
     }
@@ -1043,37 +1012,18 @@ class MainActivity : Activity() {
         if (smsThread !== view) return
         pageHost.removeView(view)
         smsThread = null
-        smsScreen?.takeIf { it.parent == null }?.let { pageHost.addView(it, FrameLayout.LayoutParams(-1, -1)) }
-        (smsScreen ?: pageRoot)?.apply {
+        pageRoot?.apply {
             visibility = View.VISIBLE
             requestApplyInsets()
         }
-        if (smsScreen != null && !isFinishing && !isDestroyed) inboxMessages.refreshThreads()
+        if (page == Page.INBOX && !isFinishing && !isDestroyed) inboxMessages.refresh()
     }
 
-    internal fun attachSmsScreen(view: View): Boolean {
-        if (smsThread != null || page != Page.INBOX || isFinishing || isDestroyed ||
-            pageRoot?.parent !== pageHost) return false
-        pageHost.addView(view, FrameLayout.LayoutParams(-1, -1))
-        smsScreen = view
-        pageRoot?.visibility = View.GONE
-        view.requestFocus()
-        view.requestApplyInsets()
-        return true
-    }
-
-    internal fun detachSmsScreen(view: View) {
-        if (smsScreen !== view) return
-        pageHost.removeView(view)
-        smsScreen = null
-        if (smsThread == null) pageRoot?.visibility = View.VISIBLE
-    }
-
-    private fun inbox(body: LinearLayout, limit: Int): EditText {
-        val search = inboxMessages.showSearch(body)
-        body.addView(ui.space(8))
+    internal fun showCallActivity(limit: Int = 50) {
+        lateinit var history: android.app.Dialog
+        val body = ui.form()
         body.addView(ui.row().apply {
-            addView(ui.text("Screened calls", 19, medium = true).apply { isAccessibilityHeading = true }, ui.weighted())
+            addView(ui.text("History", 19, medium = true).apply { isAccessibilityHeading = true }, ui.weighted())
             addView(ui.iconButton("Manage inbox", "MORE") { forms.manageInbox() })
         })
         if (!status().screeningEnabled) {
@@ -1081,7 +1031,7 @@ class MainActivity : Activity() {
             body.addView(ui.space(8))
         }
         val entries = engine.store.inbox(limit + 1)
-        val whatsappReplies = inboxMessages.whatsappReplies(limit)
+        val whatsappReplies = engine.store.recentWhatsAppReplies(limit)
         if (whatsappReplies.isNotEmpty()) {
             body.addView(ui.section("WhatsApp auto-replies"))
             whatsappReplies.forEach { reply ->
@@ -1096,7 +1046,7 @@ class MainActivity : Activity() {
                 body.addView(ui.space(7))
             }
         }
-        if (entries.isEmpty() && whatsappReplies.isEmpty()) body.addView(empty("INBOX", "No screened calls", "Calls appear as Android delivers them to PeaceMode."))
+        if (entries.isEmpty() && whatsappReplies.isEmpty()) body.addView(empty("INBOX", "No call activity", "Calls appear as Android delivers them to PeaceMode."))
         entries.take(limit).forEach { event ->
             val status = buildList {
                 add(event.action.label)
@@ -1117,8 +1067,11 @@ class MainActivity : Activity() {
             })
             body.addView(ui.space(7))
         }
-        if (entries.size > limit) body.addView(ui.button("Show more calls") { inboxLimit += 50; render(keepScroll = true) })
-        return search
+        if (entries.size > limit) body.addView(ui.button("Show more calls") {
+            history.dismiss()
+            showCallActivity(limit + 50)
+        })
+        history = ui.sheet("Call activity", body)
     }
 
     private fun statistics(body: LinearLayout) {
@@ -1872,8 +1825,7 @@ class MainActivity : Activity() {
 
     internal fun refreshContactViews() {
         if (isFinishing || isDestroyed) return
-        inboxMessages.invalidateContacts()
-        inboxMessages.refreshThreads()
+        inboxMessages.refresh()
         warmTabs.clear()
         if (page in listOf(Page.INBOX, Page.CIRCLE, Page.CALLS)) render(keepScroll = true)
         callsPage.load()
@@ -2013,7 +1965,7 @@ class MainActivity : Activity() {
         when {
             hasAccess(permission) -> {
                 smsComposer?.refreshAccess()
-                inboxMessages.refreshThreads()
+                inboxMessages.refresh()
             }
             needsAppSettings(permission) -> appSettings()
             else -> requestPermissions(arrayOf(permission), REQUEST_MESSAGE_HISTORY)
@@ -2156,7 +2108,7 @@ class MainActivity : Activity() {
                 toast("Android didn’t grant message history access.")
             }
             smsComposer?.refreshAccess()
-            inboxMessages.refreshThreads()
+            inboxMessages.refresh()
             return
         }
         if (requestCode == REQUEST_RECEIVE_SMS) {
@@ -2217,8 +2169,6 @@ class MainActivity : Activity() {
     companion object {
         private val mainTabs = mainSectionOrder
         private val callHistoryPermissions = listOf(Manifest.permission.READ_CALL_LOG, Manifest.permission.WRITE_CALL_LOG)
-        private const val INBOX_ACTION_SIZE = 62
-        private const val INBOX_ACTION_MARGIN = 16
         private const val REQUEST_ROLE = 110
         private const val REQUEST_CONTACTS = 111
         private const val REQUEST_NOTIFICATIONS = 112

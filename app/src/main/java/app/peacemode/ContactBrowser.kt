@@ -11,10 +11,10 @@ import android.widget.ListView
 import android.widget.TextView
 
 internal fun contactBrowser(
-    ui: PeaceUi, people: List<PhoneContact>, history: (PhoneContact) -> Unit, call: (PhoneContact) -> Unit
+    ui: PeaceUi, people: List<PhoneContact>, starts: Map<Char, Int>,
+    history: (PhoneContact) -> Unit, call: (PhoneContact) -> Unit
 ): View {
     val context = ui.activity
-    val starts = contactSectionStarts(people)
     val list = ListView(context).apply {
         divider = null
         dividerHeight = 0

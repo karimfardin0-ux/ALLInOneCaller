@@ -261,7 +261,7 @@ internal object CallerSms {
         if (!supported(context)) return Plan(null, error = "Carrier SMS unavailable on this device")
         if (!hasPermission(context)) return Plan(null, error = "SEND_SMS permission denied")
         val (sim, manager) = route(context, preferred, preferSystem, pinChosen = pinChosen)
-            ?: return Plan(null, error = if (pinChosen) "Scheduled SIM unavailable. Choose a SIM to retry."
+            ?: return Plan(null, error = if (pinChosen) "Selected SIM unavailable. Choose a SIM to retry."
                 else "Choose an active SMS SIM in the chat or in Android settings")
         return try {
             val parts = manager.divideMessage(message)
@@ -286,15 +286,15 @@ internal object CallerSms {
     fun sendManual(
         engine: PeaceEngine, address: String, message: String, subscription: Int?, scheduledId: Long? = null,
         retryId: Long? = null, retryReplyId: Long? = null, locationToken: String? = null,
-        quickReply: Boolean = false
+        quickReply: Boolean = false, pinChatSim: Boolean = false
     ): Long? {
         val context = engine.context
         val store = engine.store.chat
         val number = smsPhoneNumber(address)?.takeIf(manualNumber::matches) ?: return null
         if (message.isBlank()) return null
         val plan = prepare(context, message, subscription, preferSystem = retryId != null || retryReplyId != null,
-            pinChosen = scheduledId != null || quickReply)
-        if (quickReply && (!scheduledSimMatches(subscription, plan.sim) || plan.manager == null)) return null
+            pinChosen = scheduledId != null || quickReply || pinChatSim)
+        if ((quickReply || pinChatSim) && (!scheduledSimMatches(subscription, plan.sim) || plan.manager == null)) return null
         // A scheduled message is authorized for the saved subscription only.
         // A manual resend is a new, explicit choice by the user.
         if (scheduledId != null && !scheduledSimMatches(subscription, plan.sim)) {
@@ -306,6 +306,7 @@ internal object CallerSms {
         val prefix = when {
             quickReply -> QUICK_REPLY_PREFIX
             scheduledId != null -> SCHEDULED_PREFIX
+            pinChatSim -> CHAT_SIM_PREFIX
             else -> ""
         }
         val attempt = prefix + UUID.randomUUID().toString()

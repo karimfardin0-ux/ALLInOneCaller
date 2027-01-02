@@ -517,7 +517,7 @@ internal class ChatStore(private val store: PeaceStore) {
     }
 
     fun history(key: String): List<ChatMessage> = query(
-        "$HISTORY WHERE match_key = ? ORDER BY status IN ('DRAFT','SCHEDULED') DESC, timestamp DESC, id DESC LIMIT 120",
+        "$HISTORY WHERE match_key = ? ORDER BY status IN ('DRAFT','SCHEDULED') DESC, timestamp DESC, id DESC",
         arrayOf(key)
     )
 

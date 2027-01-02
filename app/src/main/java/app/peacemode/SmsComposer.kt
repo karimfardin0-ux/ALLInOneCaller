@@ -27,7 +27,9 @@ internal class SmsComposer(
     private var modeRead = false
     private var observingThread = false
     private var generation = 0
-    private var chosenSim = restoredSim
+    private val simPreferences = activity.getSharedPreferences("sms_chat_sim", android.content.Context.MODE_PRIVATE)
+    private var chosenSim = restoredSim?.takeIf(::usableSmsId)
+        ?: simPreferences.getInt(key, -1).takeIf(::usableSmsId)
     private var accounts = emptyList<SmsAccount>()
     private var effectiveSim: Int? = null
     private var contactName = nameHint?.takeIf { it.isNotBlank() && it != number && it != key }
@@ -135,7 +137,7 @@ internal class SmsComposer(
             setSingleLine()
             ellipsize = android.text.TextUtils.TruncateAt.END
         }
-        simArea = ui.col()
+        simArea = ui.row()
         body.addView(ui.row().apply {
             addView(ui.iconButton("Back", "BACK", ::back))
             addView(ui.horizontalSpace(8))
@@ -256,10 +258,12 @@ internal class SmsComposer(
                 header.text = contactName ?: "Unknown caller"
                 panel?.accessibilityPaneTitle = contactName ?: number
                 if (selectedId == chosenSim) {
-                    accounts = visibleSims
-                    if (chosenSim != resolvedSim) chosenSim = null
-                    effectiveSim = resolvedSim
-                    showSim()
+                    val next = chatSimId(visibleSims, selectedId, resolvedSim)
+                    if (accounts != visibleSims || effectiveSim != next) {
+                        accounts = visibleSims
+                        effectiveSim = next
+                        showSim()
+                    }
                 }
                 historyAccess.removeAllViews()
                 if (!read) {
@@ -285,27 +289,57 @@ internal class SmsComposer(
     private fun showSim() {
         simArea.removeAllViews()
         if (!CallerSms.supported(activity)) return
+        if (accounts.size == 2) {
+            accounts.forEachIndexed { index, account ->
+                if (index > 0) simArea.addView(ui.horizontalSpace(4))
+                val selected = account.id == effectiveSim
+                val control = ui.button(account.shortLabel, primary = selected) {
+                    if (selected) openSimPicker() else selectSim(account)
+                }.apply {
+                    isSelected = selected
+                    setPadding(ui.dp(2), 0, ui.dp(2), 0)
+                    setSingleLine()
+                    setAutoSizeTextTypeUniformWithConfiguration(10, 13, 1, android.util.TypedValue.COMPLEX_UNIT_SP)
+                    contentDescription = "Choose SMS SIM · ${account.label}"
+                }
+                simArea.addView(control, LinearLayout.LayoutParams(ui.dp(54), ui.dp(48)))
+            }
+            return
+        }
         val selected = accounts.firstOrNull { it.id == effectiveSim }
-        val label = selected?.label ?: "Choose SMS SIM"
-        simArea.addView(ui.pill(selected?.shortLabel ?: "SIM").apply {
-            minimumHeight = ui.dp(44)
-            maxWidth = ui.dp(78)
+        simArea.addView(ui.button("${selected?.shortLabel ?: "SIM"} ▾", click = ::openSimPicker).apply {
+            setPadding(ui.dp(8), 0, ui.dp(8), 0)
             setSingleLine()
-            ellipsize = android.text.TextUtils.TruncateAt.END
-            gravity = Gravity.CENTER
-            contentDescription = if (selected == null) label else "Choose SMS SIM. $label"
-            background = ui.ripple(ui.palette.accentSurface, 22, ui.palette.line)
-            with(ui) { makeButton(::openSimPicker) }
-        }, LinearLayout.LayoutParams(-2, -2))
+            contentDescription = "Choose SMS SIM" + (selected?.let { " · ${it.label}" } ?: "")
+        }, LinearLayout.LayoutParams(-2, ui.dp(48)))
     }
 
     private fun openSimPicker() {
-        when {
-            accounts.isNotEmpty() -> chooseSim()
-            !activity.hasAccess(Manifest.permission.READ_PHONE_STATE) ->
-                activity.askCallsAccess(Manifest.permission.READ_PHONE_STATE)
-            else -> activity.toast("Choose an active SMS SIM in Android settings.")
+        if (!activity.hasAccess(Manifest.permission.READ_PHONE_STATE)) {
+            activity.askCallsAccess(Manifest.permission.READ_PHONE_STATE)
+            return
         }
+        val available = activeSmsAccounts(activity).orEmpty()
+        if (available != accounts) {
+            accounts = available
+            showSim()
+        }
+        if (available.isEmpty()) activity.toast("Android did not report any active SIMs. Check SIM settings.")
+        else chooseSim()
+    }
+
+    private fun selectSim(account: SmsAccount) {
+        if (!isOpen()) return
+        if (CallerSms.scheduledSim(activity, account.id) != account.id) {
+            activity.toast("This SIM is unavailable for SMS. Check SIM settings.")
+            load()
+            return
+        }
+        chosenSim = account.id
+        effectiveSim = account.id
+        simPreferences.edit().putInt(key, account.id).apply()
+        showSim()
+        updateSendButton()
     }
 
     private fun chooseSim() {
@@ -313,16 +347,21 @@ internal class SmsComposer(
         lateinit var picker: Dialog
         accounts.forEach { account ->
             options.addView(ui.button(account.label, primary = account.id == effectiveSim) {
-                chosenSim = account.id
-                effectiveSim = account.id
                 picker.dismiss()
-                showSim()
-                updateSendButton()
-                load()
+                selectSim(account)
             })
             options.addView(ui.space(6))
         }
-        picker = ui.sheet("Choose SMS SIM", options, actions = listOf(SheetAction("Cancel")))
+        options.addView(ui.button("Use Android default") {
+            picker.dismiss()
+            chosenSim = null
+            simPreferences.edit().remove(key).apply()
+            effectiveSim = CallerSms.picker(activity, null).second
+            showSim()
+            updateSendButton()
+        })
+        picker = ui.sheet("Choose SMS SIM", options, subtitle = "Saved for this chat only",
+            actions = listOf(SheetAction("Cancel")))
     }
 
     private fun showThread(messages: List<SmsMessage>, jumpToLatest: Boolean = false) {
@@ -411,6 +450,7 @@ internal class SmsComposer(
             chooseSim()
             return
         }
+        val pinChatSim = chosenSim != null
         submitting = true
         setStatus("Requesting SMS send…")
         updateSendButton()
@@ -418,13 +458,15 @@ internal class SmsComposer(
             deliveredAt = null, partsSent = 0, mmsError = null))
         activity.tasks.execute {
             val id = platformOr("Cannot send SMS from the composer", null) {
-                CallerSms.sendManual(activity.engine, number, message, explicit, retryId = retry?.localId, retryReplyId = retry?.replyId)
+                CallerSms.sendManual(activity.engine, number, message, explicit, retryId = retry?.localId,
+                    retryReplyId = retry?.replyId, pinChatSim = pinChatSim)
             }
             activity.runOnUiThread {
                 if (!isOpen()) return@runOnUiThread
                 submitting = false
                 if (id == null) {
-                    setStatus("Could not start sending. Check SMS access, the number and your SMS SIM.")
+                    setStatus(if (pinChatSim) "Couldn’t send with the selected SIM. Check SMS access or choose another SIM."
+                        else "Could not start sending. Check SMS access, the number and your SMS SIM.")
                 } else {
                     if (clearEditor && input.text.toString().trim() == message) input.text.clear()
                     setStatus("")
@@ -583,6 +625,10 @@ internal class SmsComposer(
     private fun showChatOptions() {
         closeInputPanels()
         ui.sheet("Chat options", ui.form(), actions = listOf(
+            SheetAction("Choose SMS SIM") { menu ->
+                menu.dismiss()
+                openSimPicker()
+            },
             SheetAction("Select messages") { menu ->
                 menu.dismiss()
                 selected = mutableSetOf()
